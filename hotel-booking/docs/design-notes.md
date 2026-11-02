@@ -187,3 +187,60 @@ S1/S3 latency and load targets are not benchmark results. S2 concurrent safety
 is deliberately unmet. Real maintenance/pricing, the 30% policy, booking/payment
 integration, durable state and delivery retries are outside P06. S5 is covered
 for an immediate sender failure; S6 has the SMS example and import checks.
+
+# P07 design notes
+
+## Before
+
+The supplied virtual environment pointed to another computer. Baseline behaviour
+was checked with the local Python: all eight tests passed, the nine demo lines
+matched, and the race accepted two bookings. Dependencies are now listed in
+requirements.txt; requirements-dev.txt includes it.
+
+## API decisions
+
+- Free rooms and the `after` cursor use lexical room-number order: R10 precedes
+  R7. `limit` defaults to 20, accepts 1–100, and `next` is null on the last page.
+- Clients compare the stable problem `title`; `detail` is human-readable text.
+  All five business/input errors use application/problem+json.
+- Room type is catalog data, not a fixed API enum.
+- The adapter lives outside the four modules and imports their public contracts.
+  main.py selects the database adapters. Each request gets its own SQLAlchemy
+  session/store; changed cancellation status is committed before returning HTTP.
+- The static OpenAPI contract is resolved relative to the source file, so serving
+  it does not depend on the shell's current directory.
+- The database is exposed on loopback only. HOTEL_DB_PORT controls both Compose
+  and the app connection, with 5432 as default.
+
+## API tests
+
+- Search: GET availability returns 200 and the exact R7/R8 response.
+- Booking: POST Maya returns 201 R101; overlapping Omar returns 409 Unavailable.
+- Dates: equal dates return 400 InvalidDates with problem details.
+- Cancellation: first DELETE returns an empty 204; the next returns 404 NotFound.
+
+## Deliberately deferred
+
+BookingService and the P06 demo/race remain unchanged. Counting rows for ids and
+checking availability before inserting are not concurrency-safe; P09 addresses
+this. The sender is simulated. It runs before transaction commit, so a future
+real delivery integration will need commit-aware delivery. Searches still query
+once per room; P08 measures and caches them. No load measurements are claimed.
+
+## After
+
+- Checks: 17 tests passed (8 behaviour, 4 required API, 5 contract-edge tests),
+  and 3 import contracts kept. OpenAPI 3.1 validation passed with
+  openapi-spec-validator 0.9.0. Demo and race retained their P06 output.
+- Seven real HTTP answers matched exactly: 200, 201, 409, 400, 200, 204, 404;
+  see api-check.md. The additional tests cover invalid JSON/content types,
+  strict dates/limits, unknown rooms, lexical pagination, notification failure,
+  and serving the contract from another working directory.
+- Restart: a new R102 booking survived stopping and starting the server process;
+  search returned only R8. PostgreSQL held R101 Cancelled and R102 Confirmed.
+  The database was stopped without removing its volume, ready for P08.
+
+Validation environment: Python 3.15.0, FastAPI 0.162.0, SQLAlchemy 2.1.6,
+psycopg 3.3.6, Uvicorn 0.54.0 and Import Linter 2.15. The supplied httpx 0.28.1
+works with TestClient; installed Starlette emits a deprecation notice recommending
+httpx2. It does not fail the tests. No dependency migration beyond P07 was made.

@@ -1,58 +1,196 @@
-# Hotel booking · P03–P06
+# Hotel booking · P03–P07
 
-P03, P04, P05 va P06 materiallari asosida yig‘ilgan yakuniy Python loyihasi.
-Barcha joriy kod va hujjatlar shu papkada. Ishga tushirish uchun boshqa dars
-papkalariga murojaat qilinmaydi. Python 3.11 yoki yangiroq versiya kerak.
+Python 3.11+ loyihasi: Rooms, Reservations, Payments va Notifications modullari.
+P07 FastAPI orqali qidirish, bron qilish va bekor qilishni taqdim etadi;
+bronlar PostgreSQL 18 da saqlanadi.
 
-## Ishga tushirish
+## 1. Muhitni tayyorlash (birinchi marta)
 
-Terminalni `hotel-booking/` papkasida oching:
+Docker Desktop’ni oching. PyCharm’da `hotel-booking` papkasini loyiha sifatida
+oching va pastdagi Terminal oynasiga o‘ting. Terminal shu papkada bo‘lsin.
+Ko‘chirilgan eski `.venv` boshqa kompyuterga tegishli bo‘lishi mumkin, shuning
+uchun yangi muhitdan foydalanamiz.
+
+macOS/Linux:
+
+```sh
+python3 -m venv .venv-p07
+source .venv-p07/bin/activate
+python -m pip install -r requirements.txt
+```
+
+Windows PowerShell:
+
+```powershell
+python -m venv .venv-p07
+.venv-p07\Scripts\Activate.ps1
+python -m pip install -r requirements.txt
+```
+
+PyCharm interpreter sifatida loyiha ichidagi `.venv-p07/bin/python` ni tanlang
+(Windows: `.venv-p07\Scripts\python.exe`). `main.py` Run konfiguratsiyasida
+working directory — `hotel-booking`, script — `main.py`, parameters — bo‘sh.
+
+## 2. PostgreSQL’ni yoqish
+
+```sh
+docker compose up -d --wait
+docker compose ps
+```
+
+`db` servisi `healthy` bo‘lishi kerak. Birinchi ishga tushishda R7 va R8 yaratiladi.
+Oldingi bronlar mavjud bo‘lsa saqlanadi. PyCharm’dan bazaga ulanish uchun ham
+shu servis ishlashi kerak; API serverini yoqish shart emas.
+
+## 3. API va Swagger’ni ochish
+
+Virtual muhit faollashtirilgan terminalda:
+
+```sh
+python main.py
+```
+
+Terminalni ochiq qoldiring. Brauzerda **http://localhost:5080/docs** ni oching.
+http://localhost:5080 ham Swagger’ga yo‘naltiradi. API kontrakti:
+http://localhost:5080/openapi.yaml.
+
+Swagger UI JavaScript/CSS fayllarini CDN’dan yuklaydi, shuning uchun sahifani
+birinchi ochishda internet kerak. Endpointlar lokal API va PostgreSQL bilan ishlaydi.
+
+## 4. Swagger orqali ketma-ket sinash
+
+1. **GET /rooms/availability** ni oching, kerak bo‘lsa **Try it out** bosing.
+   `checkIn`: `2026-12-12`, `checkOut`: `2026-12-14`, `limit`: `20`;
+   `after` ni bo‘sh qoldiring. **Execute** bosing. `200` javobida bo‘sh xonalar chiqadi.
+2. **POST /reservations** ni oching. Request body’ga quyidagini kiriting va
+   **Execute** bosing:
+
+   ```json
+   {
+     "guestName": "Maya",
+     "guestEmail": "maya@example.com",
+     "room": "R7",
+     "checkIn": "2026-12-12",
+     "checkOut": "2026-12-14"
+   }
+   ```
+
+   `201` javobidagi `id` ni nusxalang. ID doim R101 bo‘lmaydi: avvalgi bronlarga
+   qarab o‘zgaradi. Agar `409 Unavailable` kelsa, shu sanalarda xona band;
+   GET natijasidan bo‘sh xona tanlang yoki boshqa sanalar ishlating.
+3. Xuddi shu POST’ni qayta yuboring: `409 Unavailable` keladi.
+4. GET’ni o‘sha sanalar bilan takrorlang: band qilingan xona ro‘yxatda chiqmaydi.
+5. **DELETE /reservations/{id}** ni oching. POST javobidan olgan `id` ni kiriting
+   va **Execute** bosing. `204` — bron bekor qilindi, response body bo‘sh.
+6. GET’ni takrorlang: xona yana bo‘sh. Shu ID’ni yana DELETE qilsangiz, `404 NotFound`.
+7. Xato sanani sinash uchun POST’da `checkOut` ni `checkIn` bilan bir xil qiling:
+   `400 InvalidDates` qaytadi.
+
+Har bir so‘rovdan keyin Swagger’dagi **Server response → Code / Response body**
+bo‘limini tekshiring. **Schemas** bo‘limi so‘rov va javob formatlarini ko‘rsatadi.
+Swagger’dan yuborilgan bronlar haqiqiy lokal bazada saqlanadi.
+
+## 5. PostgreSQL’ni PyCharm’ga ulash
+
+1. PostgreSQL ishlayotganiga ishonch hosil qiling: `docker compose ps`.
+2. **View → Tool Windows → Database** oynasini oching.
+3. **+ → Data Source → PostgreSQL** ni tanlang.
+4. Quyidagi qiymatlarni kiriting:
+
+   | Maydon | Qiymat |
+   |---|---|
+   | Name | Hotel local |
+   | Host | `localhost` |
+   | Port | `5432` |
+   | Authentication | User & Password |
+   | User | `hotel` |
+   | Password | `hotel` |
+   | Database | `hotel` |
+   | Schema | `public` |
+   | SSL | Disable (lokal Docker bazasi) |
+
+   JDBC URL: `jdbc:postgresql://localhost:5432/hotel`.
+   PostgreSQL URI: `postgresql://hotel:hotel@localhost:5432/hotel`.
+   Bu qiymatlar `docker-compose.yml` dagi lokal o‘quv bazasiga tegishli.
+5. **Download missing driver files** chiqsa bosing, keyin **Test Connection**.
+   Ulanish muvaffaqiyatli bo‘lsa **Apply → OK** bosing.
+6. `hotel → public → tables` ichidan `rooms` va `reservations` ni oching.
+   Swagger’da bron qilganingizdan keyin jadvalni **Refresh** qiling.
+7. Query Console’da quyidagilarni bajarib ko‘rishingiz mumkin:
+
+   ```sql
+   SELECT * FROM rooms ORDER BY number;
+   SELECT id, guest_name, room, check_in, check_out, status
+   FROM reservations ORDER BY id;
+   ```
+
+Database oynasi bo‘lmasa, PyCharm sozlamalarida **Database Tools and SQL**
+plagini mavjud/yoqilganligini tekshiring. Imkoniyat versiya va litsenziyangizga
+bog‘liq bo‘lishi mumkin.
+[JetBrains ulanish qo‘llanmasi](https://www.jetbrains.com/help/pycharm/quick-start-with-database-functionality.html).
+
+## 6. Keyingi safar ishga tushirish va to‘xtatish
+
+macOS/Linux:
+
+```sh
+source .venv-p07/bin/activate
+docker compose up -d --wait
+python main.py
+```
+
+So‘ng http://localhost:5080/docs ni oching. To‘xtatish: API terminalida **Ctrl+C**,
+keyin `docker compose down`. Ma’lumotlar volume’da saqlanadi.
+`docker compose down -v` bazani o‘chiradi; odatiy to‘xtatishda `-v` ishlatmang.
+
+## Ulanish ishlamasa
+
+- **Connection refused**: Docker Desktop va `docker compose up -d --wait` ni tekshiring.
+- **5432 port band**: macOS/Linux’da `export HOTEL_DB_PORT=55432`, PowerShell’da
+  `$env:HOTEL_DB_PORT="55432"` o‘rnating. Xuddi shu terminaldan Compose va API’ni
+  ishga tushiring. PyCharm database portini ham `55432` qiling. PyCharm Run orqali
+  API ishga tushsa, uning environment variables qismiga `HOTEL_DB_PORT=55432` qo‘shing.
+- **ModuleNotFoundError**: `.venv-p07` faolligini va `pip install -r requirements.txt`
+  bajarilganini tekshiring; PyCharm interpreter’i ham shu muhit bo‘lsin.
+- **Swagger bo‘sh sahifa**: internet/CDN ulanishini tekshiring va sahifani yangilang.
+- **409 Unavailable**: xona oldingi bron bilan band. Boshqa sana/xona tanlang
+  yoki kerakli bronni ID orqali bekor qiling.
+
+To‘liq P07 HTTP misollari va restart sinovi: [API check](docs/api-check.md).
+
+## Tekshirish
 
 ```sh
 python -m unittest -v
-python main.py
+lint-imports --no-cache
+python main.py --demo
 python main.py --race
 ```
 
-Ilova va uning 8 ta testi faqat Python standart kutubxonasidan foydalanadi.
-Modullar chegaralarini tekshiruvchi vositani bir marta o‘rnating:
+17 test: 8 mavjud xulq testi, 4 P07 API testi va 5 qo‘shimcha kontrakt testi.
+3 arxitektura kontrakti. Testlar, demo va race uchun Docker talab qilinmaydi.
+Demo hamda race list store ishlatadi; oddiy `python main.py` PostgreSQL ishlatadi.
+Race ataylab ikki bronni qabul qiladi: parallel bron qilish P09 da tuzatiladi.
+Payments hali bron oqimiga ulanmagan; email sender simulyatsiya, haqiqiy xabar
+jo‘natilmaydi.
 
-```sh
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements-dev.txt
-lint-imports --no-cache
-```
+Ish tugaganda `docker compose down` bilan to‘xtating. Ma’lumot volume ichida
+saqlanadi; `down -v` uni o‘chiradi.
 
-Windows PowerShell uchun faollashtirish: `.venv\Scripts\Activate.ps1`.
+## P07 natijalari
 
-## Papka tarkibi
+| Qism | Fayl |
+|---|---|
+| Yuklama taxmini | [capacity.md](docs/capacity.md), [L04 qaydlari](docs/l04-notes.md) |
+| PostgreSQL 18 va boshlang‘ich jadvallar | `docker-compose.yml`, `db/init.sql` |
+| Uchta endpoint va beshta xato nomi | [OpenAPI](docs/openapi.yaml), `hotel_booking/api.py` |
+| PostgreSQL adapterlari | `rooms/internal.py`, `reservations/internal.py` |
+| Har so‘rov uchun session va commit | `main.py` |
+| HTTP testlar | `test_api.py`, `test_api_contract.py` |
+| Amaliy tekshiruv | [api-check.md](docs/api-check.md) |
+| Qarorlar va chegaralar | [P07 design notes](docs/design-notes.md#p07-design-notes) |
 
-```text
-hotel-booking/
-├── docs/
-│   ├── requirements.md
-│   ├── design-notes.md
-│   ├── quality-scenarios.md
-│   ├── contexts.md
-│   ├── adr-001-modular-monolith.md
-│   └── diagrams.drawio
-├── hotel_booking/
-│   ├── __init__.py
-│   ├── rooms/           # Room, RoomCatalog; internal.py
-│   ├── reservations/    # BookingService, domain, store contract; internal.py
-│   ├── payments/        # PaymentService, PaymentStatus; internal.py
-│   └── notifications/   # Confirmation, NotificationSender; internal.py
-├── main.py
-├── test_booking_service.py
-├── pyproject.toml
-└── requirements-dev.txt
-```
-
-`main.py` obyektlarni yig‘adi. Moduldan tashqaridagi ilova kodi faqat shu faylda
-`internal.py` klasslarini tanlaydi; testlar ham ulardan foydalanishi mumkin.
-Payments alohida shartnoma va simulyatsiyaga ega, lekin bron qilish oqimiga hali
-ulanmagan. Demo haqiqiy to‘lov olmaydi, email yoki SMS jo‘natmaydi.
+Quyidagi P05/P06 bo‘limlari oldingi bosqichlar tarixini saqlaydi.
 
 ## P05 · Bajarilgan vazifalar
 

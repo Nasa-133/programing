@@ -244,3 +244,33 @@ Validation environment: Python 3.15.0, FastAPI 0.162.0, SQLAlchemy 2.1.6,
 psycopg 3.3.6, Uvicorn 0.54.0 and Import Linter 2.15. The supplied httpx 0.28.1
 works with TestClient; installed Starlette emits a deprecation notice recommending
 httpx2. It does not fail the tests. No dependency migration beyond P07 was made.
+
+# P08 design notes
+
+## Cache rule
+Booking never reads the cache: POST and DELETE ask PostgreSQL; only GET /rooms/availability uses Redis.
+
+## After
+- Checks: 19 tests (8 behaviour + 11 API/contract) and 3 import contracts green.
+- Measurements: 1,000 searches cost 2,000 database queries without a cache and 2 with it (docs/cache-experiment.md).
+- Stale result: without invalidation a search showed booked R7 as free; raising `availability:version` after every booking and cancel fixed it, and booking was never wrong (409).
+
+# P09 design notes
+
+- Every P08 check sent one request at a time, so none could find the double booking; `tools/race_http.py` with `HOTEL_SLOW_STEP=1` reproduces it every run (docs/interleaving.md).
+- Ids now come from the `reservation_ids` sequence (`next_reservation_id`), so two bookings are never both R101.
+- `ReservationStore.save` promises to raise `OverlapRejected`: the list store checks under a lock, PostgreSQL uses the exclusion constraint `reservations_no_overlap`. BookingService turns it into `Unavailable` (409).
+- Decision and rejected alternatives: [ADR-003](adr-003-booking-concurrency.md).
+- Checks: 21 tests and 3 import contracts green; `--race` prints "Only one guest has R7."; the race tool against two instances gives one 201 and one 409.
+
+# P10 design notes
+
+- The room is the guest's the moment the reservation commits; the confirmation email was making them wait 1 s more (docs/queue-trace.md).
+- Kept: a bounded in-memory queue with one worker and counted rejections — the work is not owned by the request, has one stage and needs a limit.
+- Rejected: an actor per room — it would move the booking rule out of the database (ADR-003).
+- Rejected: a reactive pipeline — there is only one stage.
+- Rejected: fork-join — nobody waits for the email; it is not part of the booking.
+- Rejected: structured concurrency — the email must outlive the request that caused it.
+- Rejected: STM — there is no shared state to compose.
+- Still cannot: survive the process being killed; queued confirmations vanish without a trace (transactional outbox, P17).
+- Checks: 24 tests and 3 import contracts green. Decision: [ADR-004](adr-004-notification-concurrency.md).

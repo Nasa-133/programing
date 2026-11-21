@@ -1,8 +1,10 @@
-# Hotel booking · P03–P07
+# Hotel booking · P03–P10
 
 Python 3.11+ loyihasi: Rooms, Reservations, Payments va Notifications modullari.
 P07 FastAPI orqali qidirish, bron qilish va bekor qilishni taqdim etadi;
-bronlar PostgreSQL 18 da saqlanadi.
+bronlar PostgreSQL 18 da saqlanadi. P08 qidiruvni Redis 8 da keshlaydi, P09 bron
+qoidasini PostgreSQL exclusion constraint bilan himoyalaydi, P10 tasdiq xatini
+chegaralangan fon navbatiga (queue) o‘tkazadi.
 
 ## 1. Muhitni tayyorlash (birinchi marta)
 
@@ -38,7 +40,9 @@ docker compose up -d --wait
 docker compose ps
 ```
 
-`db` servisi `healthy` bo‘lishi kerak. Birinchi ishga tushishda R7 va R8 yaratiladi.
+`db` va `cache` (Redis) servislari `healthy` bo‘lishi kerak. Birinchi ishga tushishda R7 va R8 yaratiladi.
+P09 dan oldin yaratilgan bazani bir marta yangilang:
+`docker compose exec -T db psql -U hotel -d hotel < db/p09-upgrade.sql`.
 Oldingi bronlar mavjud bo‘lsa saqlanadi. PyCharm’dan bazaga ulanish uchun ham
 shu servis ishlashi kerak; API serverini yoqish shart emas.
 
@@ -167,15 +171,36 @@ python main.py --demo
 python main.py --race
 ```
 
-17 test: 8 mavjud xulq testi, 4 P07 API testi va 5 qo‘shimcha kontrakt testi.
-3 arxitektura kontrakti. Testlar, demo va race uchun Docker talab qilinmaydi.
-Demo hamda race list store ishlatadi; oddiy `python main.py` PostgreSQL ishlatadi.
-Race ataylab ikki bronni qabul qiladi: parallel bron qilish P09 da tuzatiladi.
+24 test: 8 xulq testi, 6 API testi (P07 + P08 kesh), 5 kontrakt testi,
+2 P09 parallel bron testi va 3 P10 navbat testi. 3 arxitektura kontrakti.
+Testlar, demo va race uchun Docker talab qilinmaydi.
+Demo hamda race list store ishlatadi; oddiy `python main.py` PostgreSQL va Redis ishlatadi.
+`--race` endi "Only one guest has R7." deydi: list store lock ostida tekshiradi.
 Payments hali bron oqimiga ulanmagan; email sender simulyatsiya, haqiqiy xabar
 jo‘natilmaydi.
 
+### O‘lchov va sinov vositalari (ilova ishlab turganda, ikkinchi terminalda)
+
+| Buyruq | Nima qiladi |
+|---|---|
+| `python tools/measure.py` | 1000 ta qidiruv: o‘rtacha, p95 va GET /stats farqi (P08) |
+| `HOTEL_SLOW_STEP=1 python main.py` + `python tools/race_http.py` | Ikki bir vaqtdagi bron: bitta 201, bitta 409 (P09) |
+| `HOTEL_PORT=5081 python main.py` + `python tools/race_http.py http://localhost:5081` | Ikki instansiya bitta bazada (P09) |
+| `HOTEL_EMAIL_SECONDS=1 python main.py` + `python tools/burst.py` | 30 ta bron: navbat nimani qabul qildi/rad etdi (P10) |
+
+Muhit o‘zgaruvchilari: `HOTEL_DB_PORT`, `HOTEL_REDIS_PORT`, `HOTEL_PORT`, `HOTEL_SLOW_STEP`,
+`HOTEL_EMAIL_SECONDS`, `HOTEL_QUEUE_CAPACITY` (standart 10), `HOTEL_WORKERS` (standart 1).
+
 Ish tugaganda `docker compose down` bilan to‘xtating. Ma’lumot volume ichida
 saqlanadi; `down -v` uni o‘chiradi.
+
+## P08–P10 natijalari
+
+| Bosqich | Nima qilindi | Hujjat |
+|---|---|---|
+| P08 | GET /stats, Redis cache-aside (TTL 30 s, versiya bilan invalidatsiya); 1000 qidiruv: 2000 → 2 DB so‘rovi | [cache-experiment.md](docs/cache-experiment.md), [ADR-002](docs/adr-002-cache-availability.md) |
+| P09 | Double booking qayta hosil qilindi; lock, FOR UPDATE, optimistic va exclusion constraint solishtirildi; constraint saqlandi | [interleaving.md](docs/interleaving.md), [ADR-003](docs/adr-003-booking-concurrency.md) |
+| P10 | Tasdiq xati chegaralangan navbatga o‘tdi: bron 1.02 s → ~10 ms; to‘rt hisoblagich; shutdown’da drain | [queue-trace.md](docs/queue-trace.md), [ADR-004](docs/adr-004-notification-concurrency.md) |
 
 ## P07 natijalari
 
@@ -235,9 +260,8 @@ Free rooms 12-14 Nov: R7, R8
 Confirmation emails sent: 2
 ```
 
-Race topshiriqqa ko‘ra saqlangan: `--race` R7 uchun ikkita `Confirmed` bron va
-`Double booking!` xabarini ko‘rsatadi. P06 faqat tuzilmani o‘zgartiradi; bu
-parallel bron qilish xatosini P09 da tuzatish rejalashtirilgan.
+P09 dan boshlab `--race` R7 uchun bitta bronni qabul qiladi va "Only one guest has R7."
+deydi (P06 da u ataylab `Double booking!` ko‘rsatardi).
 
 ## Manbalar qanday birlashtirildi
 

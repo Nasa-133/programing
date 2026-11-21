@@ -1,17 +1,16 @@
 """Contract edges beyond the four P07 acceptance examples; no database required."""
 import json
 import unittest
-from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from fastapi.testclient import TestClient
 
-from hotel_booking.api import create_app
+from hotel_booking.api import Stats
 from hotel_booking.reservations import BookingService
 from hotel_booking.reservations.internal import InMemoryReservationStore
 from hotel_booking.rooms import Room
-from test_api import MAYA, SEARCH, new_client
+from test_api import MAYA, SEARCH, new_app, new_client
 
 
 class ApiContractTests(unittest.TestCase):
@@ -46,11 +45,7 @@ class ApiContractTests(unittest.TestCase):
         rooms = [Room('R8', 'Deluxe'), Room('R7', 'Standard'), Room('R10', 'Family')]
         service = BookingService(rooms, InMemoryReservationStore(), None)
 
-        @contextmanager
-        def unit_of_work():
-            yield service
-
-        with TestClient(create_app(rooms, unit_of_work)) as client:
+        with TestClient(new_app(rooms, service, Stats())) as client:
             first = client.get(SEARCH + '&limit=1').json()
             self.assertEqual([{'number': 'R10', 'type': 'Family'}], first['rooms'])
             self.assertEqual('R10', first['next'])
@@ -71,11 +66,7 @@ class ApiContractTests(unittest.TestCase):
         rooms = [Room('R7', 'Standard')]
         service = BookingService(rooms, InMemoryReservationStore(), FailingSender())
 
-        @contextmanager
-        def unit_of_work():
-            yield service
-
-        with TestClient(create_app(rooms, unit_of_work)) as client:
+        with TestClient(new_app(rooms, service, Stats())) as client:
             response = client.post('/reservations', json=MAYA)
             self.assertEqual(201, response.status_code)
             self.assertTrue(response.json()['notificationFailed'])

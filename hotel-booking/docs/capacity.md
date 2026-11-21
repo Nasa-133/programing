@@ -20,6 +20,7 @@ These are estimates from assumptions, not measurements. P08 measures the real ap
 | Storage | 20 × 365 × 600 bytes | 4.38 MB a year |
 | Bandwidth, peak | 3.33 × 2 KB and 0.17 × 2 MB | search 6.67 KB/s, photos 333 KB/s |
 
-## To measure later
-- p95 of 1,000 searches for 12–14 Nov, target ≤ 1 s (S1): P08.
-- Database queries per search (GET /stats): P08.
+## Measured in P08
+- p95 of 1,000 searches for 12–14 Nov, target ≤ 1 s (S1): 3.0 ms without a cache, 1.0 ms with Redis.
+- Database queries per search (GET /stats): 2 without a cache (one per room), 0.002 with the cache.
+  Details: [cache-experiment.md](cache-experiment.md).

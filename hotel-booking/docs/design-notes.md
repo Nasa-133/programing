@@ -303,3 +303,11 @@ Booking never reads the cache: POST and DELETE ask PostgreSQL; only GET /rooms/a
 - Step 4: 2PC costs 3.4 ms against 2.0 ms at the median (docs/two-phase-cost.md), and the locks are held for the whole exchange.
 - Step 5: after a crash between the phases, Omar's INSERT waited on `pg_blocking_pids = {0}` until `COMMIT PREPARED` by hand, then got 409 after 15.6 s.
 - Decision: [ADR-007](adr-007-two-phase-commit.md). Checks: 39 tests and 3 import contracts green. OpenAPI is now 1.5.0.
+
+# P12c design notes
+- Step 1: P12b's app killed by its process id after R101 committed: /stats went from accepted 1 / completed 0 to all 0, and no email was ever sent (docs/outbox-trace.md).
+- Step 2: the outbox row is written in the confirm step's transaction; the relay publishes, then marks. Broker stopped: 201, the note waited, one email when it came back. Crash before the mark: note 9002 in the stream twice, one email.
+- Steps 3-4: the booking is hold / charge / confirm, with saga_runs written in each hotel step. 201 and 402 live; a crash after the charge was carried on at start and ended stuck when the refund was refused (docs/saga-trace.md).
+- Step 5: version vectors on the special request: 200, 409 VersionStale, 409 EditClash kept in clashes (docs/clash-report.md).
+- If the hotel could keep its own money, I would move "a booking and its deposit" back inside one database: one transaction, no Pending, no refunds, no in-tray.
+- Decision: [ADR-008](adr-008-sagas-and-one-database.md), which supersedes ADR-007. Checks: 54 tests and 3 import contracts green. OpenAPI is now 1.6.0.

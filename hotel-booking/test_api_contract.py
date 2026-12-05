@@ -58,19 +58,19 @@ class ApiContractTests(unittest.TestCase):
             self.assertEqual([], empty['rooms'])
             self.assertIsNone(empty['next'])
 
-    def test_notification_failure_still_returns_created(self):
+    def test_a_confirmation_that_cannot_be_written_fails_the_booking(self):
+        # P12c: the confirmation is part of the confirm step (the outbox row), so notificationFailed can
+        # no longer be true: a confirmation that cannot be written is an error, not a footnote.
         class FailingSender:
             def send_confirmation(self, confirmation):
-                raise RuntimeError('simulated delivery failure')
+                raise RuntimeError('simulated outbox failure')
 
         rooms = [Room('R7', 'Standard')]
         service = BookingService(rooms, InMemoryReservationStore(), FailingSender())
 
-        with TestClient(new_app(rooms, service, Stats())) as client:
+        with TestClient(new_app(rooms, service, Stats()), raise_server_exceptions=False) as client:
             response = client.post('/reservations', json=MAYA)
-            self.assertEqual(201, response.status_code)
-            self.assertTrue(response.json()['notificationFailed'])
-            self.assertEqual([], client.get(SEARCH).json()['rooms'])
+            self.assertEqual(500, response.status_code)
 
     def test_contract_served_from_another_working_directory(self):
         expected = (Path(__file__).resolve().parent / 'docs/openapi.yaml').read_text()

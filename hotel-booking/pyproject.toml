@@ -16,6 +16,12 @@ forbidden_modules = [
     "hotel_booking.reservations.internal",
     "hotel_booking.payments.internal",
     "hotel_booking.notifications.internal",
+    # P12c: the outbox, the broker and the email service are Notifications' own business too.
+    "hotel_booking.notifications.outbox",
+    "hotel_booking.notifications.broker",
+    "hotel_booking.notifications.email_service",
+    # P12c Step 5: the version vectors are the Reservations module's own (exported through its __init__).
+    "hotel_booking.reservations.versions",
 ]
 # A module may use its own internal code. Import Linter permits overlapping
 # source/forbidden packages, but rejects every cross-module internal dependency.

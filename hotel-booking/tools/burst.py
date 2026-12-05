@@ -5,10 +5,10 @@
 
 Every booking is for a different room and night - R7 and R8, one night each, 1 to 15 December -
 so all 30 are legal under P09's exclusion constraint and nothing is refused by the booking rule.
-Whatever is refused here was refused by the notification queue, which is the thing being measured.
-
-Start the app with HOTEL_EMAIL_SECONDS=1 first, so the confirmation sender is as slow as a real
-mail server.
+P10 measured the notification queue with it. Since P12c there is no queue to measure: every booking
+is a saga, its email is a row in the outbox, and the four notification counters on /stats stay 0.
+What is left to watch is how long each booking takes, and that the outbox empties afterwards
+(SELECT count(*) FROM outbox WHERE NOT sent). Every burst guest has a card in db/payments.sql.
 """
 import json
 import time

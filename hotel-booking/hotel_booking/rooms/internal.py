@@ -1,7 +1,7 @@
 # hotel_booking/rooms/internal.py
 from __future__ import annotations
 
-from sqlalchemy import Engine, select
+from sqlalchemy import Engine, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from hotel_booking.rooms.catalog import Room
@@ -37,3 +37,24 @@ class PostgresRoomCatalog:
     def all(self) -> list[Room]:
         with Session(self._engine) as session:
             return [Room(row.number, row.type) for row in session.scalars(select(RoomRow))]
+
+
+class InMemoryFrontDesk:
+    """P12c: every room is in service unless its number is in out_of_service. For the demo and the tests."""
+
+    def __init__(self) -> None:
+        self.out_of_service: set[str] = set()
+
+    def in_service(self, room: Room) -> bool:
+        return room.number not in self.out_of_service
+
+
+class PostgresFrontDesk:
+    """P12c: reads rooms.in_service on the caller's session, so the answer is part of that transaction."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def in_service(self, room: Room) -> bool:
+        return bool(self._session.execute(text("SELECT in_service FROM rooms WHERE number = :room"),
+                                          {"room": room.number}).scalar())

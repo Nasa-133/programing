@@ -6,12 +6,14 @@
 
 HOTEL_SLOW_STEP makes every booking wait that many seconds between checking and saving, which is
 what makes the race in tools/race_http.py happen on every run instead of now and then (P09).
-HOTEL_EMAIL_SECONDS makes the confirmation sender as slow as a real mail server; HOTEL_QUEUE_CAPACITY
-and HOTEL_WORKERS size the background queue that keeps it out of the request (P10).
+HOTEL_EMAIL_SECONDS makes the email service's sender as slow as a real mail server. (P10's
+HOTEL_QUEUE_CAPACITY and HOTEL_WORKERS are no longer read: P12c replaced the queue with the outbox.)
 HOTEL_REPLICA_PORT is the read replica (P12, default 5433), and HOTEL_READ_YOUR_WRITES_SECONDS how
 long a guest's own reads stay on the primary after she books or cancels (default 5).
-HOTEL_PAYMENTS_PORT is the payments database (P12b, default 5434); HOTEL_CRASH_BETWEEN_PHASES=1 stops
-the app between the two phases of a booking's two-phase commit (P12b Step 5).
+HOTEL_PAYMENTS_PORT is the card company's database (P12b/P12c, default 5434), HOTEL_BROKER_PORT the
+message broker (P12c, default 6380). HOTEL_CRASH_BEFORE_MARK=1 stops the app after the relay has
+published a note and before it marks it sent (P12c Step 2); HOTEL_CRASH_AFTER_CHARGE=1 stops it after the
+card company has taken a deposit and before the saga writes it down (P12c Step 4).
 """
 from __future__ import annotations
 
@@ -25,21 +27,28 @@ from datetime import date, datetime, timedelta, timezone
 import uvicorn
 from fastapi.responses import Response
 from redis import Redis
+from redis.backoff import NoBackoff
+from redis.exceptions import RedisError
+from redis.retry import Retry
 from sqlalchemy import Engine, create_engine
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from hotel_booking.api import CountingReservationStore, Stats, Work, create_app, problem
+from hotel_booking.api import CountingReservationStore, Stats, Work, create_app
 from hotel_booking.api_cache import AvailabilityCache, RedisKeyValueStore
-from hotel_booking.api_commit import Outcome, PostgresDecisionLog, PostgresParticipant, TwoPhaseCommit
 from hotel_booking.api_reads import ReadAnswer, ReadFrom, ReadYourWrites
-from hotel_booking.notifications.internal import EmailNotificationSender, QueuedNotificationSender
-from hotel_booking.payments.internal import PostgresPaymentService
+from hotel_booking.api_saga import BookingSaga, HotelWork, PostgresSagaLog
+from hotel_booking.notifications import NotificationCounts
+from hotel_booking.notifications.broker import RedisStreamBroker
+from hotel_booking.notifications.email_service import EmailService
+from hotel_booking.notifications.internal import EmailNotificationSender
+from hotel_booking.notifications.outbox import OutboxNotificationSender, OutboxRelay
+from hotel_booking.payments.internal import PostgresCardCompany
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
 from hotel_booking.reservations.internal import (InMemoryReservationStore, PostgresIdempotencyStore,
                                                 PostgresReservationStore)
 from hotel_booking.rooms import Room
-from hotel_booking.rooms.internal import InMemoryRoomCatalog, PostgresRoomCatalog
+from hotel_booking.rooms.internal import InMemoryRoomCatalog, PostgresFrontDesk, PostgresRoomCatalog
 
 R7 = Room("R7", "Standard")
 R8 = Room("R8", "Deluxe")
@@ -104,14 +113,6 @@ def run_api() -> None:
     # (HOTEL_DB_PORT and HOTEL_REDIS_PORT only if 5432 or 6379 is taken).
     engine = create_engine(f"postgresql+psycopg://hotel:hotel@localhost:{os.getenv('HOTEL_DB_PORT', '5432')}/hotel")
     rooms = PostgresRoomCatalog(engine).all()
-    # P10: the mail server is slow, and the booking no longer waits for it. HOTEL_EMAIL_SECONDS
-    # makes the sender as slow as a real one; the queue is what keeps that out of the request.
-    email = EmailNotificationSender(send_seconds=float(os.getenv("HOTEL_EMAIL_SECONDS", "0")))
-    notifications = QueuedNotificationSender(
-        email,
-        capacity=int(os.getenv("HOTEL_QUEUE_CAPACITY", "10")),
-        workers=int(os.getenv("HOTEL_WORKERS", "1")),
-    )
     stats = Stats()
     redis = Redis(host="localhost", port=int(os.getenv("HOTEL_REDIS_PORT", "6379")), decode_responses=True)
     redis.ping()  # stop here if Redis is not running
@@ -119,59 +120,90 @@ def run_api() -> None:
     # P09 Step 1 widens the gap between the check and the save, so the race happens every run.
     slow_step = float(os.getenv("HOTEL_SLOW_STEP", "0"))
 
-    # P12b: the payments database, a second PostgreSQL that commits on its own. A stopped one answers
-    # within two seconds, so the booking is refused rather than hanging. pool_pre_ping checks a pooled
-    # connection before use, so a payments database that was restarted is simply connected afresh.
-    payments_url = f"postgresql+psycopg://hotel:hotel@localhost:{os.getenv('HOTEL_PAYMENTS_PORT', '5434')}/payments"
-    payments = create_engine(payments_url, pool_pre_ping=True, connect_args={"connect_timeout": 2})
-    # P12b: the coordinator's own small pools, one per database. COMMIT PREPARED and the decision
-    # never wait for a connection a request is holding, and nothing connects until it is needed.
-    hotel_commits = create_engine(engine.url, pool_size=2, max_overflow=0, pool_pre_ping=True)
-    payments_commits = create_engine(payments_url, pool_size=2, max_overflow=0, pool_pre_ping=True,
-                                     connect_args={"connect_timeout": 2})
+    def new_service(session: Session) -> tuple[PostgresReservationStore, BookingService]:
+        # One transaction's booking service: the store, the front desk and the outbox all on its session.
+        store = PostgresReservationStore(session, rooms)
+        return store, BookingService(rooms, CountingReservationStore(store, stats), OutboxNotificationSender(session),
+                                     slow_step_seconds=slow_step, front_desk=PostgresFrontDesk(session))
 
-    def between_phases(transaction: str) -> None:
-        # P12b Step 5: the coordinator dies after the decision is written and before anybody is told.
+    def unit_of_work(work: Work, always_commit: bool = False) -> Response:
+        # One request that changes only the hotel database - a cancel, a special-request edit. P11: one
+        # transaction, committed only when the request succeeded (or, for an edit, always: a clash it
+        # wrote down must survive the 409).
+        with Session(engine) as session:
+            transaction = session.begin()
+            store, service = new_service(session)
+            answer = work(service, PostgresIdempotencyStore(session))
+            store.save_changes()
+            if always_commit or 200 <= answer.status_code < 300:
+                transaction.commit()
+            else:
+                transaction.rollback()
+            return answer
+
+    # P12c Step 3: one step of the saga is one hotel transaction - the reservations, the keys, saga_runs
+    # and the outbox on one session. It commits when work returns; an exception rolls everything back.
+    def hotel(work):
+        with Session(engine) as session, session.begin():
+            store, service = new_service(session)
+            done = work(HotelWork(service, PostgresIdempotencyStore(session), PostgresSagaLog(session)))
+            store.save_changes()
+            return done
+
+    # P12c: the card company's database. A stopped one must answer at once, so a booking is refused in
+    # two seconds rather than hanging; pool_pre_ping connects afresh after a restart.
+    card = PostgresCardCompany(create_engine(
+        f"postgresql+psycopg://hotel:hotel@localhost:{os.getenv('HOTEL_PAYMENTS_PORT', '5434')}/payments",
+        pool_pre_ping=True, connect_args={"connect_timeout": 2}))
+
+    def after_charge(charge_request: str) -> None:
+        # Step 4: the card company has taken the money, and the saga has not written it down yet.
         # os._exit stops the process at once, the way a crash does: nothing unwinds, nothing is sent.
-        if os.getenv("HOTEL_CRASH_BETWEEN_PHASES") == "1":
-            print(f"HOTEL_CRASH_BETWEEN_PHASES: booking-{transaction} and payment-{transaction} are prepared "
-                  "and the decision is written; stopping before either database is told.", flush=True)
+        if os.getenv("HOTEL_CRASH_AFTER_CHARGE") == "1":
+            print(f"HOTEL_CRASH_AFTER_CHARGE: {charge_request} is charged and the run still says room_reserved"
+                  " - stopping now.", flush=True)
             os._exit(1)
 
-    coordinator = TwoPhaseCommit(PostgresDecisionLog(hotel_commits), between_phases)
+    def rooms_changed() -> None:
+        # The search cache must not decide a booking. A cache that cannot be reached is said once per
+        # step and skipped: the answer it could not clear expires by itself within 30 seconds.
+        try:
+            cache.invalidate()
+        except RedisError:
+            print("Search cache: not cleared - a search can be up to 30 seconds old.", flush=True)
 
-    def unit_of_work(work: Work) -> Response:
-        # One request: a fresh store over its own session, counted for GET /stats. P11 makes it one
-        # transaction, shared by the reservations and the idempotency keys, committed only when the
-        # request succeeded - so a refused booking leaves no key behind, and a crash midway leaves
-        # neither the key nor the booking.
-        # P12b adds a second transaction, in the payments database, opened only when a deposit is
-        # taken - so a cancel never needs the payments database. If work raises, closing the
-        # sessions rolls both transactions back.
-        with Session(engine) as session, Session(payments) as payments_session:
-            transaction = session.begin()
-            store = PostgresReservationStore(session, rooms)
-            keys = PostgresIdempotencyStore(session)
-            deposits = PostgresPaymentService(payments_session)
-            answer = work(BookingService(rooms, CountingReservationStore(store, stats), notifications,
-                                         slow_step_seconds=slow_step, payments=deposits), keys)
-            store.save_changes()
-            if not 200 <= answer.status_code < 300:
-                transaction.rollback()  # and the payments transaction, if any, when its session closes
-                return answer
-            if deposits.taken_for is None:
-                # A cancel, or a retry answered from its key: only the hotel database changed.
-                transaction.commit()
-                return answer
-            # P12b: two databases changed. They commit together, or neither does.
-            outcome = coordinator.commit(deposits.taken_for, [
-                PostgresParticipant("booking", session, hotel_commits),
-                PostgresParticipant("payment", payments_session, payments_commits),
-            ])
-            if outcome == Outcome.ABORTED:
-                return problem(503, "NotBooked",
-                               "The two databases could not both promise to commit, so nothing was booked.")
-            return answer
+    saga = BookingSaga(hotel, card, after_charge, rooms_changed=rooms_changed)
+
+    # P12c Step 4: before the app takes a single request, every booking a crash left halfway is carried
+    # on from what saga_runs says - the same code a request runs, so a resumed charge is the same charge.
+    for reservation_id, found, ended in saga.resume_unfinished():
+        print(f"Recovery: {reservation_id} was {found}, now {ended}.", flush=True)
+
+    # P12c Step 2: the relay and the email service, each on its own connections - one to the hotel
+    # database, one to the broker - so neither ever waits for a connection a request is holding.
+    def new_broker() -> RedisStreamBroker:
+        # No retries inside the Redis client, and two-second timeouts: a broker that is down shows up
+        # in the relay's and the email service's own loops, which say so once and try every second.
+        port = int(os.getenv("HOTEL_BROKER_PORT", "6380"))
+        return RedisStreamBroker(lambda: Redis(host="localhost", port=port, decode_responses=True,
+                                               retry=Retry(NoBackoff(), 0), socket_connect_timeout=2,
+                                               socket_timeout=2))
+
+    def before_mark(note_id: int) -> None:
+        # Step 2: the relay dies after the broker has the note and before the outbox says so.
+        if os.getenv("HOTEL_CRASH_BEFORE_MARK") == "1":
+            print(f"HOTEL_CRASH_BEFORE_MARK: note {note_id} is published and not marked sent - stopping now.",
+                  flush=True)
+            os._exit(1)
+
+    # HOTEL_EMAIL_SECONDS makes the mail server as slow as a real one; only the email service waits for it.
+    email = EmailNotificationSender(send_seconds=float(os.getenv("HOTEL_EMAIL_SECONDS", "0")))
+    relay = OutboxRelay(create_engine(engine.url, pool_size=1, max_overflow=0, pool_pre_ping=True),
+                        new_broker(), before_mark)
+    emails = EmailService(create_engine(engine.url, pool_size=1, max_overflow=0, pool_pre_ping=True),
+                          new_broker(), email)
+    relay.start()
+    emails.start()
 
     # P12: the same tables on the replica, through a second engine: one engine is one database.
     # A short connect timeout, so a replica that is down sends the read to the primary quickly.
@@ -188,7 +220,7 @@ def run_api() -> None:
         # session ends the read's implicit transaction.
         with Session(database) as session:
             store = PostgresReservationStore(session, rooms)
-            return work(BookingService(rooms, CountingReservationStore(store, stats), notifications))
+            return work(BookingService(rooms, CountingReservationStore(store, stats), OutboxNotificationSender(session)))
 
     def reads(wanted: ReadFrom, work: Callable[[BookingService], Response]) -> ReadAnswer:
         # One read, on the database the API asked for. If the replica fails to answer - stopped,
@@ -201,16 +233,19 @@ def run_api() -> None:
                 print(f"The replica did not answer ({' '.join(str(error.orig).split())}); reading from the primary.")
         return ReadAnswer(read_on(engine, work), ReadFrom.PRIMARY)
 
+    # P12c: the queue in memory is gone - the outbox owes the emails now - so its four counters on
+    # GET /stats stay 0 (docs/adr-008-sagas-and-one-database.md).
+    no_queue = NotificationCounts(0, 0, 0, 0)
+
     # P09 Step 4 starts a second instance with HOTEL_PORT=5081, against the same database.
     try:
-        uvicorn.run(create_app(rooms, unit_of_work, reads, own_writes, stats, cache, notifications.counts),
+        uvicorn.run(create_app(rooms, unit_of_work, reads, own_writes, stats, cache, saga, lambda: no_queue),
                     host="localhost", port=int(os.getenv("HOTEL_PORT", "5080")))
     finally:
-        # P10 Step 6: drain the queue before the worker stops, so a polite shutdown owes nobody
-        # an email. Nothing here helps with kill -9: see docs/queue-trace.md.
-        print(f"Draining the notification queue: {notifications.counts().queued} to go")
-        notifications.close(drain=True)
-        print(f"Notification worker stopped. {notifications.counts()}")
+        # A polite shutdown stops the two loops. A crash stops them too, and loses nothing: what is
+        # owed is in the outbox and in the broker, not in this process.
+        relay.stop()
+        emails.stop()
 
 
 if __name__ == "__main__":

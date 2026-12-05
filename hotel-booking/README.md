@@ -1,4 +1,4 @@
-# Hotel booking · P03–P12b
+# Hotel booking · P03–P12c
 
 Python 3.11+ loyihasi: Rooms, Reservations, Payments va Notifications modullari.
 P07 FastAPI orqali qidirish, bron qilish va bekor qilishni taqdim etadi;
@@ -8,7 +8,10 @@ chegaralangan fon navbatiga (queue) o‘tkazadi. P11 bronni `Idempotency-Key` bi
 xavfsiz qayta yuboriladigan qiladi. P12 o‘qishlarni PostgreSQL replikasiga
 yo‘naltiradi, bron qilgan mehmon esa 5 soniya davomida primary’dan o‘qiydi.
 P12b har bir bronda alohida to‘lov bazasidan depozit (kechasiga 120 EUR) oladi va
-ikkala bazani two-phase commit bilan birga commit qiladi.
+ikkala bazani two-phase commit bilan birga commit qiladi. P12c pulni "karta kompaniyasi"ga
+o‘tkazadi: bron endi saga (hold → charge → confirm), tasdiq xati outbox jadvali, relay va
+broker (ikkinchi Redis) orqali yuboriladi, maxsus so‘rov (special request) esa version
+vector bilan himoyalanadi.
 
 ## 1. Muhitni tayyorlash (birinchi marta)
 
@@ -44,8 +47,8 @@ docker compose up -d --wait
 docker compose ps
 ```
 
-`db`, `replica` (5433-port, faqat o‘qish uchun nusxa), `payments` (5434-port, to‘lov
-bazasi) va `cache` (Redis) servislari `healthy` bo‘lishi kerak. Birinchi ishga tushishda R7 va R8 yaratiladi.
+`db`, `replica` (5433-port, faqat o‘qish uchun nusxa), `payments` (5434-port, karta
+kompaniyasi), `cache` (Redis) va `broker` (6380-port, diskka yozadigan ikkinchi Redis) servislari `healthy` bo‘lishi kerak. Birinchi ishga tushishda R7 va R8 yaratiladi.
 P09 dan oldin yaratilgan bazani bir marta yangilang:
 `docker compose exec -T db psql -U hotel -d hotel < db/p09-upgrade.sql`.
 P11 dan oldingi bazaga `idempotency_keys` jadvalini qo‘shish:
@@ -57,13 +60,17 @@ keyin slot, keyin qolgan servislar:
 docker compose up -d --wait db
 docker compose exec -T db psql -U hotel -d hotel < db/p12-upgrade.sql
 docker compose exec -T db psql -U hotel -d hotel < db/p12b-upgrade.sql
+docker compose exec -T db psql -U hotel -d hotel < db/p12c-upgrade.sql
 docker compose up -d --wait
+docker compose exec -T payments psql -U hotel -d payments < db/p12c-payments-upgrade.sql
 ```
 
-P12b: `payments` bazasi birinchi ishga tushishda `db/payments.sql` dan yaratiladi. Unda
-Maya, Omar va Nora uchun 500 EUR, Ali uchun 100 EUR bo‘ladi. Pul tugasa, hisoblarni
-qayta tiklash:
-`docker compose exec payments psql -U hotel -d payments -c "UPDATE accounts SET balance = CASE guest_email WHEN 'ali@example.com' THEN 100 ELSE 500 END;"`
+Barcha upgrade skriptlarini qayta ishlatish xavfsiz: borini o‘tkazib yuboradi.
+
+P12b/P12c: `payments` bazasi (karta kompaniyasi) birinchi ishga tushishda `db/payments.sql`
+dan yaratiladi. Unda Maya, Omar va Nora uchun 500 EUR, Ali uchun 100 EUR bo‘ladi. Pul tugasa
+yoki karta yopilgan bo‘lsa, hisoblarni qayta tiklash:
+`docker compose exec payments psql -U hotel -d payments -c "UPDATE accounts SET closed = false, balance = CASE guest_email WHEN 'ali@example.com' THEN 100 ELSE 500 END;"`
 Oldingi bronlar mavjud bo‘lsa saqlanadi. PyCharm’dan bazaga ulanish uchun ham
 shu servis ishlashi kerak; API serverini yoqish shart emas.
 
@@ -116,8 +123,15 @@ birinchi ochishda internet kerak. Endpointlar lokal API va PostgreSQL bilan ishl
 9. P12: **GET /reservations/{id}** — bron sahifasi. Javobdagi `hotel-read-from`
    sarlavhasi qaysi baza javob berganini ko‘rsatadi: bron qilgandan keyin 5 soniya
    `primary`, keyin `replica`.
-10. P12b: har bir bron kechasiga 120 EUR depozit oladi (2 kecha = 240). Pul yetmasa
-    `402 DepositDeclined` qaytadi, to‘lov bazasi ishlamasa `503 NotBooked`.
+10. P12c: har bir bron kechasiga 120 EUR depozit oladi (2 kecha = 240), karta kompaniyasi
+    `c-R<n>` so‘rov id’si bilan. Pul yetmasa `402 DepositDeclined` (bron `Cancelled`),
+    karta kompaniyasi javob bermasa `503 DepositUnconfirmed`, xona depozit olinayotganda
+    xizmatdan chiqsa `409 RoomWithdrawn` (pul qaytariladi).
+11. P12c: **PUT /reservations/{id}/special-request** — body
+    `{"specialRequest": "late checkout", "basedOn": {}}`. Javobda yangi `version`
+    (`{"A": 1}`). Eski versiyaga asoslangan tahrir `409 VersionStale`, boshqa qurilmaning
+    (masalan `{"B": 1}`) tahriri bilan to‘qnashsa `409 EditClash` (ikkalasi `clashes`
+    jadvalida saqlanadi).
 
 Har bir so‘rovdan keyin Swagger’dagi **Server response → Code / Response body**
 bo‘limini tekshiring. **Schemas** bo‘limi so‘rov va javob formatlarini ko‘rsatadi.
@@ -200,15 +214,17 @@ python main.py --demo
 python main.py --race
 ```
 
-39 test: 8 xulq testi, 6 API testi (P07 + P08 kesh), 5 kontrakt testi,
-2 P09 parallel bron testi, 3 P10 navbat testi, 6 P11 xavfsiz qayta urinish testi
-5 P12 replika testi, 2 P12b depozit testi va 2 koordinator testi (`test_commit.py`).
-3 arxitektura kontrakti.
+54 test: 8 xulq testi (`test_booking_service.py`), 5 kontrakt testi, 29 API testi
+(P07–P12 + 2 depozit, 1 tugallanmagan bron takrori va 4 special request testi),
+3 outbox testi (`test_outbox.py`), 5 saga testi (`test_saga.py`) va 4 version vector testi
+(`test_versions.py`). P12b’ning two-phase commit koordinatori va `test_commit.py` olib
+tashlandi (ADR-008). 3 arxitektura kontrakti.
 Testlar, demo va race uchun Docker talab qilinmaydi.
 Demo hamda race list store ishlatadi; oddiy `python main.py` PostgreSQL va Redis ishlatadi.
 `--race` endi "Only one guest has R7." deydi: list store lock ostida tekshiradi.
-Payments hali bron oqimiga ulanmagan; email sender simulyatsiya, haqiqiy xabar
-jo‘natilmaydi.
+Demo va race depozitsiz `reserve()` (hold + confirm) ishlatadi; veb-ilova esa sagadan o‘tadi.
+Email sender simulyatsiya, haqiqiy xabar jo‘natilmaydi: ilova terminalida
+`Email for R101 sent (note 9001).` qatori chiqadi.
 
 ### O‘lchov va sinov vositalari (ilova ishlab turganda, ikkinchi terminalda)
 
@@ -217,20 +233,24 @@ jo‘natilmaydi.
 | `python tools/measure.py` | 1000 ta qidiruv: o‘rtacha, p95 va GET /stats farqi (P08) |
 | `HOTEL_SLOW_STEP=1 python main.py` + `python tools/race_http.py` | Ikki bir vaqtdagi bron: bitta 201, bitta 409 (P09) |
 | `HOTEL_PORT=5081 python main.py` + `python tools/race_http.py http://localhost:5081` | Ikki instansiya bitta bazada (P09) |
-| `HOTEL_EMAIL_SECONDS=1 python main.py` + `python tools/burst.py` | 30 ta bron: navbat nimani qabul qildi/rad etdi (P10) |
+| `python tools/burst.py` | 30 ta bron ketma-ket (P10 da navbatni o‘lchagan; P12c da navbat yo‘q, outbox bo‘shashini tekshiring) |
 | `HOTEL_URL=http://localhost:5090 python tools/race_http.py` | Race’ni boshqa portdagi ilovaga yuborish |
 | `python tools/commit_cost.py` | Ketma-ket commit va two-phase commit, 200 martadan (P12b) |
-| `HOTEL_CRASH_BETWEEN_PHASES=1 python main.py` | Koordinator ikki faza orasida o‘ladi (P12b 5-qadam, [two-databases.md](docs/two-databases.md)) |
+| `HOTEL_EMAIL_SECONDS=10 python main.py` | Sekin pochta serveri (P12c 1-qadam) |
+| `HOTEL_CRASH_BEFORE_MARK=1 python main.py` | Relay xatni broker’ga yuborgach, `sent` belgilashdan oldin o‘ladi (P12c 2-qadam, [outbox-trace.md](docs/outbox-trace.md)) |
+| `HOTEL_CRASH_AFTER_CHARGE=1 python main.py` | Karta kompaniyasi pulni olgach, saga yozib qo‘yishdan oldin o‘ladi (P12c 4-qadam, [saga-trace.md](docs/saga-trace.md)) |
 
 Muhit o‘zgaruvchilari: `HOTEL_DB_PORT`, `HOTEL_REDIS_PORT`, `HOTEL_PORT`, `HOTEL_SLOW_STEP`,
-`HOTEL_EMAIL_SECONDS`, `HOTEL_QUEUE_CAPACITY` (standart 10), `HOTEL_WORKERS` (standart 1),
-`HOTEL_REPLICA_PORT` (standart 5433), `HOTEL_READ_YOUR_WRITES_SECONDS` (standart 5),
-`HOTEL_PAYMENTS_PORT` (standart 5434), `HOTEL_CRASH_BETWEEN_PHASES`.
+`HOTEL_EMAIL_SECONDS`, `HOTEL_REPLICA_PORT` (standart 5433), `HOTEL_READ_YOUR_WRITES_SECONDS`
+(standart 5), `HOTEL_PAYMENTS_PORT` (standart 5434), `HOTEL_BROKER_PORT` (standart 6380),
+`HOTEL_CRASH_BEFORE_MARK`, `HOTEL_CRASH_AFTER_CHARGE`. P10 dagi `HOTEL_QUEUE_CAPACITY` va
+`HOTEL_WORKERS` endi o‘qilmaydi.
 
-Ilova to‘satdan to‘xtab, prepared tranzaksiya qolib ketgan bo‘lsa (xona "qotib qoladi"):
-ikkala bazada `SELECT gid FROM pg_prepared_xacts;` ni tekshiring. Keyin `decisions`
-jadvalidagi qarorga qarab ikkalasida ham `COMMIT PREPARED '...'` yoki
-`ROLLBACK PREPARED '...'` bajaring.
+Ilova bron o‘rtasida to‘xtasa, keyingi ishga tushishda u `saga_runs` dan tugallanmagan
+bronlarni o‘zi davom ettiradi (`Recovery: R103 was room_reserved, now stuck.`). Odam
+ko‘rishi kerak bo‘lganlar ("in-tray"):
+`docker compose exec db psql -U hotel -d hotel -c "SELECT reservation_id, state, outcome, note FROM saga_runs WHERE state NOT IN ('done', 'compensated');"`
+Yuborilmagan xatlar: `SELECT count(*) FROM outbox WHERE NOT sent;` (0 bo‘lishi kerak).
 
 Replikani kuzatish (P12):
 
@@ -243,7 +263,7 @@ docker compose exec replica psql -U hotel -d hotel -c "SELECT pg_wal_replay_resu
 Ish tugaganda `docker compose down` bilan to‘xtating. Ma’lumot volume ichida
 saqlanadi; `down -v` uni o‘chiradi.
 
-## P08–P12b natijalari
+## P08–P12c natijalari
 
 | Bosqich | Nima qilindi | Hujjat |
 |---|---|---|
@@ -252,7 +272,8 @@ saqlanadi; `down -v` uni o‘chiradi.
 | P10 | Tasdiq xati chegaralangan navbatga o‘tdi: bron 1.02 s → ~10 ms; to‘rt hisoblagich; shutdown’da drain | [queue-trace.md](docs/queue-trace.md), [ADR-004](docs/adr-004-notification-concurrency.md) |
 | P11 | `Idempotency-Key`: kalit va bron bitta tranzaksiyada; takror → o‘sha 201, boshqa so‘rov → 422; backoff + full jitter + deadline retry | [ADR-005](docs/adr-005-idempotent-booking.md), `hotel_booking/api_retry.py` |
 | P12 | Streaming replika; lag: 1 bron ~1–2 ms, 200 000 qator 84–271 ms; `GET /reservations/{id}`; cookie bilan read-your-writes (5 s); replika to‘xtasa — primary | [replica-lag.md](docs/replica-lag.md), [ADR-006](docs/adr-006-read-replica.md) |
-| P12b | To‘lov bazasi, kechasiga 120 EUR depozit; two-phase commit (PREPARE → decisions → COMMIT PREPARED); 2.0 → 3.4 ms; koordinator o‘lganda qo‘lda tugatish | [two-databases.md](docs/two-databases.md), [two-phase-cost.md](docs/two-phase-cost.md), [ADR-007](docs/adr-007-two-phase-commit.md) |
+| P12b | To‘lov bazasi, kechasiga 120 EUR depozit; two-phase commit (PREPARE → decisions → COMMIT PREPARED); 2.0 → 3.4 ms; koordinator o‘lganda qo‘lda tugatish | [two-databases.md](docs/two-databases.md), [two-phase-cost.md](docs/two-phase-cost.md), [ADR-007](docs/adr-007-two-phase-commit.md) (ADR-008 bilan almashtirildi) |
+| P12c | Xotiradagi navbat o‘ldirilganda xat yo‘qoldi; outbox + relay + broker (publish, keyin mark): broker to‘xtasa ham 201, takror xat — bitta email; bron saga sifatida (Pending, `c-R<n>`, `saga_runs`), ishga tushishda tiklash, rad etilgan refund → in-tray; version vector: 200 / VersionStale / EditClash | [outbox-trace.md](docs/outbox-trace.md), [saga-trace.md](docs/saga-trace.md), [clash-report.md](docs/clash-report.md), [ADR-008](docs/adr-008-sagas-and-one-database.md) |
 
 ## P07 natijalari
 

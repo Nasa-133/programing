@@ -76,12 +76,16 @@ class BookingServiceTests(unittest.TestCase):
         service.reserve(NORA, R7, nov(14, 16))
         self.assertEqual(["R101", "R102"], sender.sent)
 
-    def test_a_failed_confirmation_keeps_the_booking(self):
+    def test_a_confirmation_that_cannot_be_written_fails_the_step(self):
+        # P12c: the confirmation is a row in the booking's own transaction (the outbox), so a note that
+        # cannot be written must fail the confirm step - in PostgreSQL the whole step rolls back, and the
+        # saga carries the run on at the next start. P10's "keep the booking anyway" is gone.
         service, store, _ = new_service(failing_sender=True)
-        result = service.reserve(MAYA, R7, nov(12, 14))
-        self.assertEqual("Accepted R101", str(result))
-        self.assertTrue(result.notification_failed)
-        self.assertEqual(1, store.count())
+        with self.assertRaises(RuntimeError):
+            service.reserve(MAYA, R7, nov(12, 14))
+        # A list has no transaction to roll back, so only the error is asserted here; in PostgreSQL the
+        # Confirmed status and the outbox row are one step and roll back together.
+        self.assertEqual(1, store.count(), "the hold itself was written")
 
     def test_sms_confirmations_need_no_change_to_booking_service(self):
         sms = SmsNotificationSender()

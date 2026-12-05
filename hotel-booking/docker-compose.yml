@@ -81,7 +81,23 @@ services:
       timeout: 3s
       retries: 30
 
+  # P12c: the message broker. A second Redis, kept apart from the cache: the cache may forget, the
+  # broker may not. appendfsync always: a note is on disk before Redis says it has it.
+  broker:
+    image: redis:8
+    command: redis-server --appendonly yes --appendfsync always
+    ports:
+      - "127.0.0.1:${HOTEL_BROKER_PORT:-6380}:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - broker-data:/data
+
 volumes:
   hotel-data:
   replica-data:
   payments-data:
+  broker-data:

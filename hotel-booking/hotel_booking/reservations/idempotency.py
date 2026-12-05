@@ -54,6 +54,11 @@ class IdempotencyStore(Protocol):
         to try again. A rolled-back transaction also undoes the claim; this is the orderly case."""
         ...
 
+    def release_for(self, reservation_id: str) -> None:
+        """P12c: the saga decided "not booked" for this reservation, after its key was completed. The
+        key is freed in that same transaction, so a later attempt with it books afresh."""
+        ...
+
 
 class InMemoryIdempotencyStore:
     """Keeps idempotency keys in a dictionary, as InMemoryReservationStore keeps reservations in a
@@ -80,3 +85,8 @@ class InMemoryIdempotencyStore:
     def release(self, key: str) -> None:
         with self._lock:
             self._keys.pop(key, None)
+
+    def release_for(self, reservation_id: str) -> None:
+        with self._lock:
+            for key in [key for key, (_, stored) in self._keys.items() if stored == reservation_id]:
+                del self._keys[key]

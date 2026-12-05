@@ -1,7 +1,7 @@
 # ADR-007: a booking and its deposit commit together, with two-phase commit
 
 ## Status
-Accepted (P12b)
+Superseded by ADR-008 (P12c). Accepted in P12b.
 
 ## Context
 From P12b a booking takes a deposit of 120 EUR a night from the guest's account.

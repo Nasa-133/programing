@@ -274,3 +274,13 @@ Booking never reads the cache: POST and DELETE ask PostgreSQL; only GET /rooms/a
 - Rejected: STM — there is no shared state to compose.
 - Still cannot: survive the process being killed; queued confirmations vanish without a trace (transactional outbox, P17).
 - Checks: 24 tests and 3 import contracts green. Decision: [ADR-004](adr-004-notification-concurrency.md).
+
+# P11 design notes
+
+- Step 1: the test POSTs Maya's R7 booking with `Idempotency-Key: k-7f3a`, ignores the reply and POSTs it again. Against the P10 app the retry got `409 Unavailable` for Maya's own room, and there was still exactly one reservation, so counting rows proved nothing.
+- Steps 2–3: `idempotency_keys` has the key as its primary key. The key is claimed, the room booked and `reservation_id` filled in, all in ONE transaction. The unit of work commits only a 2xx answer.
+- Step 4: a duplicate-key error (SQLSTATE 23505, and nothing broader) on the key INSERT now means "seen before". Roll back to the savepoint, read the stored row and answer the same 201. No second booking is made.
+- Step 5: if the stored hash differs, the answer is `422 IdempotencyKeyReused`. OpenAPI is now 1.3.0.
+- Step 6: `hotel_booking/api_retry.py` does exponential backoff from 100 ms to a 3200 ms cap, with full jitter. Its deadline is measured on a monotonic clock, so failed attempts count too, and it never retries a request that is wrong (4xx).
+- Added beyond the course text: a refused booking releases its key, so the same key may book once the room is free. Two overlapping INSERTs that deadlock (40P01) are retried once inside their savepoint.
+- Decision: [ADR-005](adr-005-idempotent-booking.md). Checks: 30 tests and 3 import contracts green.

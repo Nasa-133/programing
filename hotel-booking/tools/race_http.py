@@ -4,6 +4,7 @@ prints what each one got back and how many confirmed reservations the room ended
 
   python tools/race_http.py                             both requests to http://localhost:5080
   python tools/race_http.py http://localhost:5081        Omar's request to the second instance
+  HOTEL_URL=http://localhost:5090 python tools/race_http.py    Maya's (and Omar's) base URL
 
 Start the app with HOTEL_SLOW_STEP=1 first. Without it the gap between the check and the save is
 too small to land in reliably, and the race shows up only now and then.
@@ -18,6 +19,7 @@ pays for connection pools and import work, which can cost more than Maya's head 
 from __future__ import annotations
 
 import json
+import os
 import sys
 import threading
 import urllib.error
@@ -41,7 +43,7 @@ def book(base: str, body: dict) -> str:
 
 
 def main() -> None:
-    maya_base = "http://localhost:5080"
+    maya_base = os.getenv("HOTEL_URL", "http://localhost:5080")
     omar_base = sys.argv[1] if len(sys.argv) > 1 else maya_base
     answers: dict[str, str] = {}
 

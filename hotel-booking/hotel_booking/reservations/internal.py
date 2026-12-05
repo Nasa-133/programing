@@ -5,17 +5,20 @@ import threading
 from datetime import date
 
 from sqlalchemy import exists, func, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 
 from hotel_booking.reservations.booking import OverlapRejected
 from hotel_booking.reservations.domain import DateRange, Guest, Reservation
+from hotel_booking.reservations.idempotency import KeyClaim
 from hotel_booking.rooms import Room
 
 # The name of the exclusion constraint in db/init.sql. The store recognises this one violation
 # and turns it into OverlapRejected; any other IntegrityError is a real fault and is re-raised.
 NO_OVERLAP_CONSTRAINT = "reservations_no_overlap"
 EXCLUSION_VIOLATION = "23P01"  # SQLSTATE exclusion_violation; a duplicate id would be 23505
+UNIQUE_VIOLATION = "23505"     # P11: a second claim of the same idempotency key
+DEADLOCK_DETECTED = "40P01"    # P11: two overlapping INSERTs each waiting on the other's index entry
 
 
 class InMemoryReservationStore:
@@ -88,21 +91,40 @@ class PostgresReservationStore:
         return f"R{self._session.scalar(text("SELECT nextval('reservation_ids')"))}"
 
     def save(self, reservation: Reservation) -> None:
+        try:
+            self._insert(reservation)
+        except IntegrityError as error:
+            self._raise_if_overlap(reservation, error)
+            raise  # a duplicate id, or anything else: a real fault, not a double booking
+        except OperationalError as error:
+            # P11: inside one transaction, two overlapping INSERTs can each insert their index entry
+            # and then wait for the other's: PostgreSQL breaks that deadlock by failing one of them.
+            # Only the savepoint is rolled back, so the INSERT is asked once more: by then the other
+            # transaction has finished, and the exclusion constraint gives its usual answer.
+            if getattr(error.orig, "sqlstate", None) != DEADLOCK_DETECTED:
+                raise
+            try:
+                self._insert(reservation)
+            except IntegrityError as again:
+                self._raise_if_overlap(reservation, again)
+                raise
+
+    def _insert(self, reservation: Reservation) -> None:
         row = ReservationRow(id=reservation.id, guest_name=reservation.guest.name, guest_email=reservation.guest.email,
                              room=reservation.room.number, check_in=reservation.stay.check_in,
                              check_out=reservation.stay.check_out, status=reservation.status.value)
-        try:
-            # A SAVEPOINT, so a refused INSERT rolls back only this statement. Without it the whole
-            # request's transaction would be poisoned and save_changes could not commit.
-            with self._session.begin_nested():
-                self._session.add(row)
-                self._session.flush()  # INSERT now: the constraint answers here, not at commit
-        except IntegrityError as error:
-            if (getattr(error.orig, "sqlstate", None) == EXCLUSION_VIOLATION
-                    and NO_OVERLAP_CONSTRAINT in str(error.orig)):
-                raise OverlapRejected(
-                    f"{reservation.room.number} already has a confirmed reservation for these nights.") from error
-            raise  # a duplicate id, or anything else: a real fault, not a double booking
+        # A SAVEPOINT, so a refused INSERT rolls back only this statement. Without it the whole
+        # request's transaction would be poisoned and could not commit.
+        with self._session.begin_nested():
+            self._session.add(row)
+            self._session.flush()  # INSERT now: the constraint answers here, not at commit
+
+    @staticmethod
+    def _raise_if_overlap(reservation: Reservation, error: IntegrityError) -> None:
+        if (getattr(error.orig, "sqlstate", None) == EXCLUSION_VIOLATION
+                and NO_OVERLAP_CONSTRAINT in str(error.orig)):
+            raise OverlapRejected(
+                f"{reservation.room.number} already has a confirmed reservation for these nights.") from error
 
     def find(self, reservation_id: str) -> Reservation | None:
         row = self._session.get(ReservationRow, reservation_id)
@@ -119,10 +141,12 @@ class PostgresReservationStore:
         return self._session.scalar(select(func.count()).select_from(self._confirmed(room, stay).subquery()))
 
     def save_changes(self) -> None:
-        """The end of the request: copy each loaded reservation's status to its row; SQLAlchemy writes what changed."""
+        """The end of the request: copy each loaded reservation's status to its row and write what
+        changed. P11: it no longer commits - the unit of work in main.py owns the transaction and
+        commits only when the request succeeded, so the idempotency key and the booking go together."""
         for row, reservation in self._loaded:
             row.status = reservation.status.value
-        self._session.commit()
+        self._session.flush()
 
     @staticmethod
     def _confirmed(room: Room, stay: DateRange):
@@ -130,3 +154,48 @@ class PostgresReservationStore:
         return select(ReservationRow.id).where(
             ReservationRow.room == room.number, ReservationRow.status == "Confirmed",
             ReservationRow.check_in < stay.check_out, stay.check_in < ReservationRow.check_out)
+
+
+class IdempotencyKeyRow(ReservationsTables):
+    """One row of the idempotency_keys table in db/init.sql (P11)."""
+    __tablename__ = "idempotency_keys"
+    key: Mapped[str] = mapped_column(primary_key=True)
+    request_hash: Mapped[str]
+    reservation_id: Mapped[str | None]
+
+
+class PostgresIdempotencyStore:
+    """Keeps idempotency keys in PostgreSQL, on the SAME session as PostgresReservationStore - which
+    is what puts the key and the booking in one transaction."""
+
+    def __init__(self, session: Session) -> None:
+        self._session = session
+
+    def claim(self, key: str, request_hash: str) -> KeyClaim:
+        try:
+            # A SAVEPOINT, as in PostgresReservationStore.save: a failed statement would otherwise
+            # poison the whole transaction, and the SELECT below could not run.
+            with self._session.begin_nested():
+                self._session.add(IdempotencyKeyRow(key=key, request_hash=request_hash))
+                self._session.flush()  # INSERT now: the primary key answers here
+        except IntegrityError as error:
+            if getattr(error.orig, "sqlstate", None) != UNIQUE_VIOLATION:
+                raise  # anything else is a real fault, not a retry
+            # Seen before. Rolling back to the savepoint has already forgotten the refused row.
+            stored = self._session.execute(
+                select(IdempotencyKeyRow.request_hash, IdempotencyKeyRow.reservation_id)
+                .where(IdempotencyKeyRow.key == key)).one()
+            return KeyClaim(False, stored.request_hash, stored.reservation_id)
+        return KeyClaim(True)
+
+    def complete(self, key: str, reservation_id: str) -> None:
+        row = self._session.get(IdempotencyKeyRow, key)
+        row.reservation_id = reservation_id
+        self._session.flush()
+
+    def release(self, key: str) -> None:
+        row = self._session.get(IdempotencyKeyRow, key)
+        if row is None:
+            return
+        self._session.delete(row)
+        self._session.flush()

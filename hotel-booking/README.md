@@ -1,11 +1,12 @@
-# Hotel booking · P03–P11
+# Hotel booking · P03–P12
 
 Python 3.11+ loyihasi: Rooms, Reservations, Payments va Notifications modullari.
 P07 FastAPI orqali qidirish, bron qilish va bekor qilishni taqdim etadi;
 bronlar PostgreSQL 18 da saqlanadi. P08 qidiruvni Redis 8 da keshlaydi, P09 bron
 qoidasini PostgreSQL exclusion constraint bilan himoyalaydi, P10 tasdiq xatini
 chegaralangan fon navbatiga (queue) o‘tkazadi. P11 bronni `Idempotency-Key` bilan
-xavfsiz qayta yuboriladigan qiladi.
+xavfsiz qayta yuboriladigan qiladi. P12 o‘qishlarni PostgreSQL replikasiga
+yo‘naltiradi, bron qilgan mehmon esa 5 soniya davomida primary’dan o‘qiydi.
 
 ## 1. Muhitni tayyorlash (birinchi marta)
 
@@ -41,11 +42,20 @@ docker compose up -d --wait
 docker compose ps
 ```
 
-`db` va `cache` (Redis) servislari `healthy` bo‘lishi kerak. Birinchi ishga tushishda R7 va R8 yaratiladi.
+`db`, `replica` (5433-port, faqat o‘qish uchun nusxa) va `cache` (Redis) servislari
+`healthy` bo‘lishi kerak. Birinchi ishga tushishda R7 va R8 yaratiladi.
 P09 dan oldin yaratilgan bazani bir marta yangilang:
 `docker compose exec -T db psql -U hotel -d hotel < db/p09-upgrade.sql`.
 P11 dan oldingi bazaga `idempotency_keys` jadvalini qo‘shish:
 `docker compose exec -T db psql -U hotel -d hotel < db/p11-upgrade.sql`.
+P12 dan oldin yaratilgan bazada replika uchun slot kerak. Tartib muhim: avval faqat `db`,
+keyin slot, keyin qolgan servislar:
+
+```sh
+docker compose up -d --wait db
+docker compose exec -T db psql -U hotel -d hotel < db/p12-upgrade.sql
+docker compose up -d --wait
+```
 Oldingi bronlar mavjud bo‘lsa saqlanadi. PyCharm’dan bazaga ulanish uchun ham
 shu servis ishlashi kerak; API serverini yoqish shart emas.
 
@@ -95,6 +105,9 @@ birinchi ochishda internet kerak. Endpointlar lokal API va PostgreSQL bilan ishl
 8. P11: POST’da `Idempotency-Key` maydoniga masalan `k-7f3a` yozib bron qiling, so‘ng
    aynan shu so‘rovni yana yuboring: ikkinchi javob ham `201` va o‘sha `id` (yangi bron
    qilinmaydi). Shu kalit bilan boshqa xona yuborilsa — `422 IdempotencyKeyReused`.
+9. P12: **GET /reservations/{id}** — bron sahifasi. Javobdagi `hotel-read-from`
+   sarlavhasi qaysi baza javob berganini ko‘rsatadi: bron qilgandan keyin 5 soniya
+   `primary`, keyin `replica`.
 
 Har bir so‘rovdan keyin Swagger’dagi **Server response → Code / Response body**
 bo‘limini tekshiring. **Schemas** bo‘limi so‘rov va javob formatlarini ko‘rsatadi.
@@ -177,8 +190,9 @@ python main.py --demo
 python main.py --race
 ```
 
-30 test: 8 xulq testi, 6 API testi (P07 + P08 kesh), 5 kontrakt testi,
-2 P09 parallel bron testi, 3 P10 navbat testi va 6 P11 xavfsiz qayta urinish testi.
+35 test: 8 xulq testi, 6 API testi (P07 + P08 kesh), 5 kontrakt testi,
+2 P09 parallel bron testi, 3 P10 navbat testi, 6 P11 xavfsiz qayta urinish testi
+va 5 P12 replika testi.
 3 arxitektura kontrakti.
 Testlar, demo va race uchun Docker talab qilinmaydi.
 Demo hamda race list store ishlatadi; oddiy `python main.py` PostgreSQL va Redis ishlatadi.
@@ -197,12 +211,21 @@ jo‘natilmaydi.
 | `HOTEL_URL=http://localhost:5090 python tools/race_http.py` | Race’ni boshqa portdagi ilovaga yuborish |
 
 Muhit o‘zgaruvchilari: `HOTEL_DB_PORT`, `HOTEL_REDIS_PORT`, `HOTEL_PORT`, `HOTEL_SLOW_STEP`,
-`HOTEL_EMAIL_SECONDS`, `HOTEL_QUEUE_CAPACITY` (standart 10), `HOTEL_WORKERS` (standart 1).
+`HOTEL_EMAIL_SECONDS`, `HOTEL_QUEUE_CAPACITY` (standart 10), `HOTEL_WORKERS` (standart 1),
+`HOTEL_REPLICA_PORT` (standart 5433), `HOTEL_READ_YOUR_WRITES_SECONDS` (standart 5).
+
+Replikani kuzatish (P12):
+
+```sh
+docker compose exec db psql -U hotel -d hotel -c "SELECT state, sync_state, pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn) AS bytes_behind FROM pg_stat_replication;"
+docker compose exec replica psql -U hotel -d hotel -c "SELECT pg_wal_replay_pause();"    # replikani "ortda qoldirish"
+docker compose exec replica psql -U hotel -d hotel -c "SELECT pg_wal_replay_resume();"   # qayta ulash
+```
 
 Ish tugaganda `docker compose down` bilan to‘xtating. Ma’lumot volume ichida
 saqlanadi; `down -v` uni o‘chiradi.
 
-## P08–P11 natijalari
+## P08–P12 natijalari
 
 | Bosqich | Nima qilindi | Hujjat |
 |---|---|---|
@@ -210,6 +233,7 @@ saqlanadi; `down -v` uni o‘chiradi.
 | P09 | Double booking qayta hosil qilindi; lock, FOR UPDATE, optimistic va exclusion constraint solishtirildi; constraint saqlandi | [interleaving.md](docs/interleaving.md), [ADR-003](docs/adr-003-booking-concurrency.md) |
 | P10 | Tasdiq xati chegaralangan navbatga o‘tdi: bron 1.02 s → ~10 ms; to‘rt hisoblagich; shutdown’da drain | [queue-trace.md](docs/queue-trace.md), [ADR-004](docs/adr-004-notification-concurrency.md) |
 | P11 | `Idempotency-Key`: kalit va bron bitta tranzaksiyada; takror → o‘sha 201, boshqa so‘rov → 422; backoff + full jitter + deadline retry | [ADR-005](docs/adr-005-idempotent-booking.md), `hotel_booking/api_retry.py` |
+| P12 | Streaming replika; lag: 1 bron ~1–2 ms, 200 000 qator 84–271 ms; `GET /reservations/{id}`; cookie bilan read-your-writes (5 s); replika to‘xtasa — primary | [replica-lag.md](docs/replica-lag.md), [ADR-006](docs/adr-006-read-replica.md) |
 
 ## P07 natijalari
 

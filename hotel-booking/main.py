@@ -8,6 +8,8 @@ HOTEL_SLOW_STEP makes every booking wait that many seconds between checking and 
 what makes the race in tools/race_http.py happen on every run instead of now and then (P09).
 HOTEL_EMAIL_SECONDS makes the confirmation sender as slow as a real mail server; HOTEL_QUEUE_CAPACITY
 and HOTEL_WORKERS size the background queue that keeps it out of the request (P10).
+HOTEL_REPLICA_PORT is the read replica (P12, default 5433), and HOTEL_READ_YOUR_WRITES_SECONDS how
+long a guest's own reads stay on the primary after she books or cancels (default 5).
 """
 from __future__ import annotations
 
@@ -15,16 +17,19 @@ import os
 import sys
 import threading
 import time
-from datetime import date
+from collections.abc import Callable
+from datetime import date, datetime, timedelta, timezone
 
 import uvicorn
 from fastapi.responses import Response
 from redis import Redis
-from sqlalchemy import create_engine
+from sqlalchemy import Engine, create_engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from hotel_booking.api import CountingReservationStore, Stats, Work, create_app
 from hotel_booking.api_cache import AvailabilityCache, RedisKeyValueStore
+from hotel_booking.api_reads import ReadAnswer, ReadFrom, ReadYourWrites
 from hotel_booking.notifications.internal import EmailNotificationSender, QueuedNotificationSender
 from hotel_booking.reservations import BookingResult, BookingService, DateRange, Guest
 from hotel_booking.reservations.internal import (InMemoryReservationStore, PostgresIdempotencyStore,
@@ -128,9 +133,37 @@ def run_api() -> None:
                 transaction.rollback()
             return answer
 
+    # P12: the same tables on the replica, through a second engine: one engine is one database.
+    # A short connect timeout, so a replica that is down sends the read to the primary quickly.
+    replica = create_engine(
+        f"postgresql+psycopg://hotel:hotel@localhost:{os.getenv('HOTEL_REPLICA_PORT', '5433')}/hotel",
+        connect_args={"connect_timeout": 2}, pool_pre_ping=True)
+    # P12: how long a guest's own reads stay on the primary after she writes. It must be far longer
+    # than the lag measured in docs/replica-lag.md.
+    own_writes = ReadYourWrites(lambda: datetime.now(timezone.utc),
+                                timedelta(seconds=float(os.getenv("HOTEL_READ_YOUR_WRITES_SECONDS", "5"))))
+
+    def read_on(database: Engine, work: Callable[[BookingService], Response]) -> Response:
+        # No transaction is committed and nothing is saved: a read changes nothing. Closing the
+        # session ends the read's implicit transaction.
+        with Session(database) as session:
+            store = PostgresReservationStore(session, rooms)
+            return work(BookingService(rooms, CountingReservationStore(store, stats), notifications))
+
+    def reads(wanted: ReadFrom, work: Callable[[BookingService], Response]) -> ReadAnswer:
+        # One read, on the database the API asked for. If the replica fails to answer - stopped,
+        # restarting, refusing connections - the read is asked again on the primary, which always
+        # has the answer, and Hotel-Read-From says so. Anything else is a bug and is not caught.
+        if wanted == ReadFrom.REPLICA:
+            try:
+                return ReadAnswer(read_on(replica, work), ReadFrom.REPLICA)
+            except OperationalError as error:
+                print(f"The replica did not answer ({' '.join(str(error.orig).split())}); reading from the primary.")
+        return ReadAnswer(read_on(engine, work), ReadFrom.PRIMARY)
+
     # P09 Step 4 starts a second instance with HOTEL_PORT=5081, against the same database.
     try:
-        uvicorn.run(create_app(rooms, unit_of_work, stats, cache, notifications.counts),
+        uvicorn.run(create_app(rooms, unit_of_work, reads, own_writes, stats, cache, notifications.counts),
                     host="localhost", port=int(os.getenv("HOTEL_PORT", "5080")))
     finally:
         # P10 Step 6: drain the queue before the worker stops, so a polite shutdown owes nobody

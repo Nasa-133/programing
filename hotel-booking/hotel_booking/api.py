@@ -7,6 +7,9 @@ which store the endpoints use, through unit_of_work.
 
 P11: POST /reservations reads an optional Idempotency-Key header, and every handler hands its
 answer back to the unit of work, which commits a 2xx and rolls back anything else.
+
+P12: reads that may be a moment old - a search that misses the cache, GET /reservations/{id} - go
+through reads, to the database ReadYourWrites chooses. Writes keep the unit of work, on the primary.
 """
 from __future__ import annotations
 
@@ -22,6 +25,7 @@ from fastapi.openapi.docs import get_swagger_ui_html
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
 from hotel_booking.api_cache import AvailabilityCache
+from hotel_booking.api_reads import READ_FROM_HEADER, ReadWork, ReadYourWrites, answered
 from hotel_booking.notifications import NotificationCounts
 from hotel_booking.reservations import (BookingResult, BookingService, DateRange, Guest, IdempotencyStore, Reservation,
                                        ReservationStore, hash_request)
@@ -115,7 +119,8 @@ def to_http(result: BookingResult) -> JSONResponse:
     return problem(400, "InvalidDates", "checkOut must be after checkIn.")
 
 
-def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache: AvailabilityCache,
+def create_app(rooms: list[Room], unit_of_work: UnitOfWork, reads: ReadWork, own_writes: ReadYourWrites,
+               stats: Stats, cache: AvailabilityCache,
                notification_counts: Callable[[], NotificationCounts] | None = None) -> FastAPI:
     # docs/openapi.yaml is the contract, so FastAPI must not publish one of its own.
     app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
@@ -151,7 +156,8 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache:
         return JSONResponse(answer)
 
     @app.get("/rooms/availability")
-    def find_free_rooms(checkIn: str = "", checkOut: str = "", limit: str = "20", after: str = "") -> JSONResponse:
+    def find_free_rooms(request: Request, checkIn: str = "", checkOut: str = "", limit: str = "20",
+                        after: str = "") -> JSONResponse:
         check_in, check_out = parse_date(checkIn), parse_date(checkOut)
         if check_in is None or check_out is None:
             return problem(400, "InvalidDates", DATE_DETAIL)
@@ -165,6 +171,7 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache:
         # Cache-aside (L04): Redis first; only on a miss ask PostgreSQL, then keep a copy.
         key = cache.key(checkIn, checkOut)
         cached = cache.get(key)
+        read_from = None  # Redis answered: no database did
         if cached is not None:
             stats.add("cacheHits")
             numbers = cached.split(",")
@@ -173,20 +180,24 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache:
             stats.add("cacheMisses")
             free = []
 
-            def search(service: BookingService, keys: IdempotencyStore) -> Response:
+            def search(service: BookingService) -> Response:
                 free.extend(service.find_free_rooms(stay))
-                return Response(status_code=200)  # a read: nothing to commit, nothing harmed by it
+                return Response(status_code=200)
 
-            unit_of_work(search)
+            # P12: the replica, or the primary for a guest who has just written.
+            read_from = reads(own_writes.choose(request), search).read_from
             cache.set(key, ",".join(sorted(room.number for room in free)))
         # Cursor pagination (L04): the rooms after the last one the client has seen, in text order.
         rest = sorted((room for room in free if room.number > after), key=lambda room: room.number)
         page = rest[:int(limit)]
-        return JSONResponse({
+        answer = JSONResponse({
             "checkIn": checkIn, "checkOut": checkOut,
             "rooms": [{"number": room.number, "type": room.type} for room in page],
             "next": page[-1].number if len(rest) > len(page) else None,
         })
+        if read_from is not None:
+            answer.headers[READ_FROM_HEADER] = read_from.value
+        return answer
 
     @app.post("/reservations")
     def reserve(request: Request, body: Any = Body(None)) -> Response:
@@ -238,7 +249,22 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache:
         answer = unit_of_work(book)
         if answer.status_code == 201:
             cache.invalidate()  # after the unit of work: the booking is saved in PostgreSQL
+            own_writes.remember(answer)  # P12: her next reads go to the primary for a while
         return answer
+
+    @app.get("/reservations/{reservation_id}")
+    def read_reservation(request: Request, reservation_id: str) -> Response:
+        # P12: the guest's booking page. It reads the replica, except for a guest who has just
+        # written: she reads the primary, which certainly has her booking.
+        def find(service: BookingService) -> Response:
+            found = service.find_reservation(reservation_id)
+            if found is None:
+                return problem(404, "NotFound", f"There is no reservation {reservation_id}.")
+            return JSONResponse({"id": found.id, "room": found.room.number,
+                                 "checkIn": found.stay.check_in.isoformat(),
+                                 "checkOut": found.stay.check_out.isoformat(), "status": found.status.value})
+
+        return answered(reads(own_writes.choose(request), find))
 
     @app.delete("/reservations/{reservation_id}")
     def cancel(reservation_id: str) -> Response:
@@ -250,6 +276,7 @@ def create_app(rooms: list[Room], unit_of_work: UnitOfWork, stats: Stats, cache:
         answer = unit_of_work(cancel_one)
         if answer.status_code == 204:
             cache.invalidate()  # after the unit of work: the cancel is saved in PostgreSQL
+            own_writes.remember(answer)  # P12: a cancel is a write too
         return answer
 
     return app

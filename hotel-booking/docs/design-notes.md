@@ -284,3 +284,13 @@ Booking never reads the cache: POST and DELETE ask PostgreSQL; only GET /rooms/a
 - Step 6: `hotel_booking/api_retry.py` does exponential backoff from 100 ms to a 3200 ms cap, with full jitter. Its deadline is measured on a monotonic clock, so failed attempts count too, and it never retries a request that is wrong (4xx).
 - Added beyond the course text: a refused booking releases its key, so the same key may book once the room is free. Two overlapping INSERTs that deadlock (40P01) are retried once inside their savepoint.
 - Decision: [ADR-005](adr-005-idempotent-booking.md). Checks: 30 tests and 3 import contracts green.
+
+# P12 design notes
+
+- Step 1: a `replica` service (port 5433) copies `db` with `pg_basebackup` through the `replica` slot, then streams. Checks: `streaming | async`, `pg_is_in_recovery() = t`, and an INSERT on the replica fails with "read-only transaction".
+- Step 2: right after a large write, trust `bytes_behind`, not `replay_lag`. `replay_lag` is the lag of the last change the replica *confirmed*, so it still showed the quiet figure (docs/replica-lag.md).
+- Step 3: the refresh said 404 while the booking existed because it was read from the replica, which had received the change but (replay paused) not applied it. Nothing was broken; the replica was behind.
+- Step 4: a 201 or 204 sets `hotel-wrote-at`. For 5 s that client's reads go to the primary; everyone else keeps reading the replica.
+- Step 5: a stopped replica only moves reads to the primary. With `remote_apply`, a stopped replica held a COMMIT in `SyncRep` until curl gave up after 10 s, and the booking was saved afterwards anyway.
+- Reads never open a write transaction. Nothing inside a booking or a cancel asks the router.
+- Decision: [ADR-006](adr-006-read-replica.md). Checks: 35 tests and 3 import contracts green. OpenAPI is now 1.4.0.

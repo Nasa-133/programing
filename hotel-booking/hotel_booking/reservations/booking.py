@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Protocol
 
 from hotel_booking.notifications import Confirmation, NotificationSender
+from hotel_booking.payments import PaymentService, PaymentStatus
 from hotel_booking.reservations.domain import DateRange, Guest, Reservation
 from hotel_booking.rooms import Room
 
@@ -60,15 +62,22 @@ class BookingResult:
         return self.outcome if self.reservation_id is None else f"{self.outcome} {self.reservation_id}"
 
 
+# P12b: what a booking takes from the guest's account, per night, in euros. The deposit is not given
+# back when a guest cancels: that is the hotel's rule (docs/adr-007-two-phase-commit.md).
+DEPOSIT_PER_NIGHT = Decimal(120)
+
+
 class BookingService:
     """Owns the booking rule. Uses only the public contracts of Rooms and Notifications."""
 
     def __init__(self, rooms: list[Room], store: ReservationStore, notifications: NotificationSender,
-                 slow_step_seconds: float = 0) -> None:
+                 slow_step_seconds: float = 0, payments: PaymentService | None = None) -> None:
         self.rooms = rooms
         self.store = store
         self.notifications = notifications
         self.slow_step_seconds = slow_step_seconds
+        # P12b: where the deposit is taken. None means no deposit (the P06 demo and the older tests).
+        self.payments = payments
 
     def find_free_rooms(self, stay: DateRange) -> list[Room]:
         return [room for room in self.rooms if not self.store.has_overlap(room, stay)]
@@ -82,6 +91,15 @@ class BookingService:
         time.sleep(self.slow_step_seconds)  # 0 normally; the race tool makes this step slow
 
         reservation = Reservation(self.store.next_reservation_id(), guest, room, stay)
+        if self.payments is not None:
+            # P12b: the deposit comes before the save, so a guest who cannot pay leaves nothing
+            # behind. In PostgreSQL the two writes are in two databases, and the unit of work in
+            # main.py commits them both or neither.
+            paid = self.payments.take_deposit(reservation.id, guest.email, DEPOSIT_PER_NIGHT * stay.nights())
+            if paid == PaymentStatus.DECLINED:
+                return BookingResult("DepositDeclined")
+            if paid == PaymentStatus.UNAVAILABLE:
+                return BookingResult("PaymentsUnavailable")
         try:
             self.store.save(reservation)
         except OverlapRejected:

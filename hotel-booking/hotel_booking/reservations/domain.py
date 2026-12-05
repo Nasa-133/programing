@@ -16,6 +16,10 @@ class DateRange:
     def is_valid(self) -> bool:
         return self.check_out > self.check_in
 
+    def nights(self) -> int:
+        """P12b: how many nights the deposit is for."""
+        return (self.check_out - self.check_in).days
+
     # Two stays overlap when they share at least one night.
     def overlaps(self, other: DateRange) -> bool:
         return self.check_in < other.check_out and other.check_in < self.check_out

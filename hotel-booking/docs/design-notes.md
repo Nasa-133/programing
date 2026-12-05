@@ -294,3 +294,12 @@ Booking never reads the cache: POST and DELETE ask PostgreSQL; only GET /rooms/a
 - Step 5: a stopped replica only moves reads to the primary. With `remote_apply`, a stopped replica held a COMMIT in `SyncRep` until curl gave up after 10 s, and the booking was saved afterwards anyway.
 - Reads never open a write transaction. Nothing inside a booking or a cancel asks the router.
 - Decision: [ADR-006](adr-006-read-replica.md). Checks: 35 tests and 3 import contracts green. OpenAPI is now 1.4.0.
+
+# P12b design notes
+
+- Step 1: a `payments` database (port 5434) holds `accounts` and `payments`. `max_prepared_transactions=10` is set on db, the replica and payments, and the hotel database has a `decisions` table.
+- Step 2: committing one after the other and dying in between left R901 booked and unpaid. With PREPARE first, both promises outlived their sessions and were finished from the decision (docs/two-databases.md).
+- Step 3: BookingService takes the deposit after the id and before the save. The unit of work rolls both back on a non-2xx answer, commits the hotel database alone when no deposit was taken, and otherwise hands both to the coordinator. 201 / 402 / 503 / 201 live, and nothing was left prepared.
+- Step 4: 2PC costs 3.4 ms against 2.0 ms at the median (docs/two-phase-cost.md), and the locks are held for the whole exchange.
+- Step 5: after a crash between the phases, Omar's INSERT waited on `pg_blocking_pids = {0}` until `COMMIT PREPARED` by hand, then got 409 after 15.6 s.
+- Decision: [ADR-007](adr-007-two-phase-commit.md). Checks: 39 tests and 3 import contracts green. OpenAPI is now 1.5.0.

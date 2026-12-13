@@ -18,6 +18,31 @@ Low-level design decides which classes the system needs, what data each class st
 - Methods: createBooking(), cancelBooking()
 - Interactions: checks room availability and creates or cancels bookings.
 
+## Where the methods live
+
+The draw.io page "Classes" holds the final version 1 model (Guest, Room,
+DateRange, Reservation, ReservationStatus, ReservationStore, EmailSender,
+BookingService).
+
+- `Cancel()` lives in Reservation, because cancelling changes the reservation's
+  own status and only the reservation owns that status.
+- `HasOverlap(room, stay)` lives in ReservationStore, because only the store can
+  see all the reservations; it asks each one `Blocks(room, stay)`, which uses
+  `DateRange.Overlaps(other)`.
+
+## Activity traces
+
+Page "Activity - book". Maya already has R7 for 12–14 November.
+
+- Omar, R7, 13–15 November: check-out after check-in? Yes. A Confirmed booking
+  shares a night? Yes (the night of the 13th). Ends at "Unavailable · save
+  nothing".
+- Nora, R7, 14–16 November: check-out after check-in? Yes. A Confirmed booking
+  shares a night? No (Maya leaves on the 14th, the range is `[)`). Saved as
+  Confirmed, email sent, ends at "Accepted + reservation id".
+- Omar, R8, 15–15 November: check-out after check-in? No. Ends at
+  "InvalidDates · save nothing".
+
 # P04 design notes
 
 These notes are reconstructed from the supplied P04 code; the original P03
